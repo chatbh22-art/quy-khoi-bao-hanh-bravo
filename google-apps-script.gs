@@ -154,7 +154,7 @@ function importLegacyYearSheets(ss) {
       if (thu > 0) {
         order++;
         transactions.push({
-          id: 'gs-' + sheetName.replace(/\D/g, '') + '-r' + (idx + 2),
+          id: 'gs-' + sheetName.replace(/\D/g, '') + '-r' + (idx + 2) + (chi > 0 ? '-in' : ''),
           type: 'income',
           date: dInfo.iso,
           category: /tự quản/i.test(title) ? 'Thu quỹ tự quản' : (/doanh số/i.test(title) ? 'Thu quỹ doanh số' : (/thưởng/i.test(title) ? 'Thưởng tập thể / Khối BH' : 'Thu khác')),
@@ -171,10 +171,20 @@ function importLegacyYearSheets(ss) {
       if (chi > 0) {
         order++;
         transactions.push({
-          id: 'gs-' + sheetName.replace(/\D/g, '') + '-r' + (idx + 2),
+          id: 'gs-' + sheetName.replace(/\D/g, '') + '-r' + (idx + 2) + (thu > 0 ? '-out' : ''),
           type: 'expense',
           date: dInfo.iso,
-          category: /du lịch|phan thiết|làng nổi|lagi/i.test(title) ? 'Du lịch / Team building' : (/(\btc\b|\bovt\b|\btcns\b|tăng ca)/i.test(title) ? 'Hỗ trợ tăng ca (TC/OVT)' : (/văn nghệ/i.test(title) ? 'Hỗ trợ Team văn nghệ' : (/phúng|viếng|thai sản|nghỉ sinh|em bé|thăm|hậu phẫu|nằm viện|đám cưới/i.test(title) ? 'Thăm hỏi / Thai sản / Hiếu hỉ' : 'Liên hoan / Ăn uống'))),
+          category: /du lịch|phan thiết|làng nổi|lagi|đồi cát/i.test(title)
+            ? 'Du lịch / Team building'
+            : (/(\btc\b|\bovt\b|\btcns\b|tăng ca)/i.test(title)
+              ? 'Hỗ trợ tăng ca (TC/OVT)'
+              : (/văn nghệ/i.test(title)
+                ? 'Hỗ trợ Team văn nghệ'
+                : (/phúng|viếng|thai sản|nghỉ sinh|em bé|thăm|hậu phẫu|nằm viện|đám cưới/i.test(title)
+                  ? 'Thăm hỏi / Thai sản / Hiếu hỉ'
+                  : (/sinh nhật|bánh gato/i.test(title)
+                    ? 'Sinh nhật / Quà tặng / Sự kiện'
+                    : (/thuế|tncn/i.test(title) ? 'Thuế / Chi khác' : 'Liên hoan / Ăn uống'))))),
           title,
           amount: chi,
           person: '',
@@ -411,7 +421,7 @@ function doPost(e) {
     writeSheetRows(txSheet, TX_HEADERS, txRows, [1, 3, 10], [6, 11]);
     writeSheetRows(planSheet, PLAN_HEADERS, planRows, [1, 4], [5]);
 
-    const nextVersion = currentVersion + 1;
+    const nextVersion = Math.max(currentVersion + 1, 2);
     const nowIso = new Date().toISOString();
 
     setMetaMap(metaSheet, {

@@ -6,6 +6,7 @@
   const LS_DATA_KEY = 'bravo_fund_live_v3';
   const LS_SYNC_CONFIG_KEY = 'bravo_fund_sync_config_v3';
   const LS_PENDING_KEY = 'bravo_fund_pending_v3';
+  const LS_LOCAL_DIRTY_KEY = 'bravo_fund_local_dirty_v3';
   const LS_LAST_SYNC_KEY = 'bravo_fund_last_sync_v3';
   const LS_ADMIN_CRED_KEY = 'bravo_admin_cred_v3';
   const LS_ADMIN_SESSION_KEY = 'bravo_admin_session_v3';
@@ -284,6 +285,13 @@
         secret: String(raw.secret || '')
       };
     }
+    if (raw.provider === 'vercel_api') {
+      return {
+        provider: 'vercel_api',
+        apiUrl: String(raw.apiUrl || './api/fund'),
+        serverProvider: String(raw.serverProvider || '')
+      };
+    }
     return null;
   }
 
@@ -322,11 +330,18 @@
 
   let syncConfig = normalizeSyncConfig(lsGetJson(LS_SYNC_CONFIG_KEY)) ||
     (DEFAULT_CLOUD_SYNC_URL ? normalizeSyncConfig({ provider: 'gas', gasUrl: DEFAULT_CLOUD_SYNC_URL, secret: '' }) : null);
+  let builtInCloudConfig = null;
+  let serverCloudStatus = { checked: false, configured: false, provider: 'none' };
   let autoSaveFileHandle = null;
   let fullGasCodeCache = null;
+  let localChangeSeq = 0;
+
+  function getActiveCloudConfig() {
+    return syncConfig || builtInCloudConfig;
+  }
 
   const syncRuntime = {
-    status: syncConfig ? 'idle' : 'local',
+    status: getActiveCloudConfig() ? 'idle' : 'local',
     pending: Boolean(lsGetJson(LS_PENDING_KEY)),
     lastSyncAt: lsGetJson(LS_LAST_SYNC_KEY) || null,
     lastError: '',
@@ -357,6 +372,57 @@
     const val = Math.round(Number(amount) || 0);
     const sign = val < 0 ? '-' : '';
     return `${sign}${vndFormatter.format(Math.abs(val))} ₫`;
+  }
+
+  function parseAmountInput(raw) {
+    if (typeof raw === 'number') return Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+    const digits = String(raw || '').replace(/\D+/g, '');
+    if (!digits) return 0;
+    const num = Number(digits);
+    return Number.isSafeInteger(num) ? num : Math.round(num);
+  }
+
+  function formatAmountInput(num) {
+    const n = Math.max(0, Math.round(Number(num) || 0));
+    return n > 0 ? vndFormatter.format(n) : '';
+  }
+
+  function attachCurrencyInputBehavior(inputEl, previewEl, errEl) {
+    if (!inputEl) return;
+    const updatePreview = (amt) => {
+      if (previewEl) previewEl.textContent = formatCurrency(amt);
+      if (errEl && amt > 0) errEl.classList.add('hidden');
+    };
+    inputEl.addEventListener('input', () => {
+      const raw = inputEl.value;
+      const selStart = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : raw.length;
+      const digitsBefore = raw.slice(0, selStart).replace(/\D/g, '').length;
+      const amt = parseAmountInput(raw);
+      const formatted = formatAmountInput(amt);
+      if (inputEl.value !== formatted) {
+        inputEl.value = formatted;
+        if (typeof inputEl.setSelectionRange === 'function') {
+          if (digitsBefore === 0) {
+            inputEl.setSelectionRange(0, 0);
+          } else {
+            let count = 0;
+            let newPos = formatted.length;
+            for (let i = 0; i < formatted.length; i++) {
+              if (/\d/.test(formatted[i])) {
+                count++;
+                if (count === digitsBefore) {
+                  newPos = i + 1;
+                  break;
+                }
+              }
+            }
+            inputEl.setSelectionRange(newPos, newPos);
+          }
+        }
+      }
+      updatePreview(amt);
+    });
+    updatePreview(parseAmountInput(inputEl.value));
   }
 
   function formatShortCurrency(amount) {
@@ -447,6 +513,25 @@
     return JSON.parse(new TextDecoder().decode(bytes));
   }
 
+  function computeDataSignature(data) {
+    if (!data || typeof data !== 'object') return '';
+    const txs = Array.isArray(data.transactions) ? data.transactions : [];
+    const pls = Array.isArray(data.plans) ? data.plans : [];
+    const delTxs = data.deletedTxIds && typeof data.deletedTxIds === 'object'
+      ? Object.keys(data.deletedTxIds).sort().map(k => `${k}:${data.deletedTxIds[k]}`).join(',')
+      : '';
+    const delPls = data.deletedPlanIds && typeof data.deletedPlanIds === 'object'
+      ? Object.keys(data.deletedPlanIds).sort().map(k => `${k}:${data.deletedPlanIds[k]}`).join(',')
+      : '';
+    const txSig = txs
+      .map(t => `${t.id}|${t.type}|${t.date}|${t.amount}|${t.title}|${t.category}|${t.person || ''}|${t.method || ''}|${t.note || ''}|${t.linkedPlanId || ''}|${t.updatedAt || 0}`)
+      .join(';');
+    const plSig = pls
+      .map(p => `${p.id}|${p.title}|${p.category}|${p.targetDate}|${p.plannedAmount}|${p.status}|${p.priority}|${p.owner || ''}|${p.note || ''}|${p.updatedAt || 0}`)
+      .join(';');
+    return `${txs.length}#${pls.length}#${delTxs}#${delPls}#${txSig}#${plSig}`;
+  }
+
   // Persistence Helpers & Cross-Tab Sync
   let fundChannel = null;
   try {
@@ -475,9 +560,14 @@
   }
 
   function persistDataLocally(data, { markUpdated = true, scheduleCloud = true, broadcast = true } = {}) {
+    const activeCfg = getActiveCloudConfig();
     if (markUpdated) {
+      localChangeSeq++;
       const prevMs = Date.parse(data.updatedAt || '') || 0;
       data.updatedAt = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+      if (canEdit() && !activeCfg) {
+        lsSetJson(LS_LOCAL_DIRTY_KEY, true);
+      }
     }
     const lsOk = lsSetJson(LS_DATA_KEY, data);
     if (!lsOk && !warnedStorageBlocked) {
@@ -490,7 +580,7 @@
       broadcastLocalChange('data');
     }
 
-    if (scheduleCloud && syncConfig && canEdit()) {
+    if (scheduleCloud && activeCfg && canEdit()) {
       syncRuntime.pending = true;
       lsSetJson(LS_PENDING_KEY, true);
       idbSet('pendingSync', true);
@@ -503,7 +593,8 @@
     syncConfig = normalizeSyncConfig(cfg);
     lsSetJson(LS_SYNC_CONFIG_KEY, syncConfig);
     idbSet('syncConfig', syncConfig);
-    if (!syncConfig) {
+    const activeCfg = getActiveCloudConfig();
+    if (!activeCfg) {
       syncRuntime.status = 'local';
       syncRuntime.pending = false;
       syncRuntime.lastError = '';
@@ -514,19 +605,69 @@
     updateSyncStatusBar();
   }
 
-  function refreshFromLocalStorageIfNewer() {
+  function refreshFromLocalStorageIfNewer(options = {}) {
+    const forceOnSigChange = Boolean(options && options.forceOnSigChange);
     const lsData = lsGetJson(LS_DATA_KEY);
     if (!lsData || typeof lsData !== 'object') return false;
-    const nextTs = Date.parse(lsData.updatedAt || '') || 0;
+    const normalizedLs = normalizeData(lsData);
+    const nextTs = Date.parse(normalizedLs.updatedAt || '') || 0;
     const curTs = Date.parse(appData.updatedAt || '') || 0;
-    const hasNewData = nextTs > curTs || (curTs === 0 && Array.isArray(lsData.transactions) && lsData.transactions.length > 0);
+    const nextVer = Number(normalizedLs.version) || 0;
+    const curVer = Number(appData.version) || 0;
+    const nextSig = computeDataSignature(normalizedLs);
+    const curSig = computeDataSignature(appData);
+    const hasNewData =
+      nextTs > curTs ||
+      nextVer > curVer ||
+      (curTs === 0 && normalizedLs.transactions.length > 0) ||
+      ((forceOnSigChange || nextTs >= curTs) && nextSig !== curSig);
     if (hasNewData) {
-      appData = normalizeData(lsData);
+      appData = normalizedLs;
       syncRuntime.loadingInitial = false;
       renderApp();
       return true;
     }
     return false;
+  }
+
+  async function refreshFromLocalStores(options = {}) {
+    if (refreshFromLocalStorageIfNewer(options)) return true;
+    const forceOnSigChange = Boolean(options && options.forceOnSigChange);
+    const idbData = await idbGet('state');
+    if (!idbData || typeof idbData !== 'object') return false;
+    const normalizedIdb = normalizeData(idbData);
+    const nextTs = Date.parse(normalizedIdb.updatedAt || '') || 0;
+    const curTs = Date.parse(appData.updatedAt || '') || 0;
+    const nextVer = Number(normalizedIdb.version) || 0;
+    const curVer = Number(appData.version) || 0;
+    const nextSig = computeDataSignature(normalizedIdb);
+    const curSig = computeDataSignature(appData);
+    if (
+      nextTs > curTs ||
+      nextVer > curVer ||
+      (curTs === 0 && normalizedIdb.transactions.length > 0) ||
+      ((forceOnSigChange || nextTs >= curTs) && nextSig !== curSig)
+    ) {
+      appData = normalizedIdb;
+      lsSetJson(LS_DATA_KEY, appData);
+      syncRuntime.loadingInitial = false;
+      renderApp();
+      return true;
+    }
+    return false;
+  }
+
+  function getCloudProviderLabel(cfg) {
+    if (!cfg) return '';
+    if (cfg.provider === 'vercel_api') {
+      const p = cfg.serverProvider || serverCloudStatus.provider;
+      if (p === 'upstash-redis') return 'Vercel Cloud (Redis)';
+      if (p === 'github-store') return 'Vercel Cloud (GitHub Store)';
+      if (p === 'supabase') return 'Vercel Cloud (Supabase)';
+      if (p === 'gas-proxy') return 'Google Sheets (Vercel Cloud)';
+      return 'Đám mây Vercel';
+    }
+    return 'Google Sheets';
   }
 
   function updateSyncStatusBar() {
@@ -535,7 +676,8 @@
     const syncNowBtn = document.getElementById('sync-now-btn');
     if (!dot || !text) return;
 
-    if (syncNowBtn) syncNowBtn.classList.toggle('hidden', !syncConfig);
+    const activeCfg = getActiveCloudConfig();
+    if (syncNowBtn) syncNowBtn.classList.toggle('hidden', !activeCfg);
 
     if (syncRuntime.loadingInitial) {
       dot.style.backgroundColor = 'var(--primary)';
@@ -543,40 +685,50 @@
       return;
     }
 
-    if (!syncConfig) {
-      dot.style.backgroundColor = 'var(--success)';
+    if (!activeCfg) {
+      dot.style.backgroundColor = 'var(--warning)';
       if (IS_ADMIN) {
-        text.textContent = `Lưu cục bộ trên trình duyệt này · Gắn Google Apps Script để đồng bộ sang điện thoại & máy khác${autoSaveFileHandle ? ' · Tự ghi file JSON' : ''}`;
+        text.textContent = `Chỉ đang lưu trên trình duyệt này (chưa đồng bộ sang máy khác) · Mở tab "Quản trị & Google Sheet" để bật đồng bộ${autoSaveFileHandle ? ' · Tự ghi JSON' : ''}`;
       } else {
-        text.textContent = 'Dữ liệu Google Sheet Tiền quỹ phòng · Tự cập nhật từ trình duyệt này';
+        text.textContent = 'Dữ liệu cục bộ trên trình duyệt này · Quản trị viên cần bật đồng bộ đám mây để mọi người xem chung';
       }
       return;
     }
 
+    const label = getCloudProviderLabel(activeCfg);
     const timeStr = syncRuntime.lastSyncAt ? formatClockTime(syncRuntime.lastSyncAt) : '';
     if (syncRuntime.status === 'syncing') {
       dot.style.backgroundColor = 'var(--primary)';
-      text.textContent = 'Đang đồng bộ trực tiếp với Google Sheets...';
+      text.textContent = `Đang đồng bộ trực tiếp với ${label}...`;
     } else if (!navigator.onLine) {
       dot.style.backgroundColor = 'var(--warning)';
       text.textContent = syncRuntime.pending
-        ? 'Ngoại tuyến — đã lưu trên máy, chờ có mạng để đồng bộ Google Sheets'
+        ? `Ngoại tuyến — đã lưu trên máy, chờ có mạng để đồng bộ ${label}`
         : 'Ngoại tuyến — đang hiển thị bản lưu bền vững trên máy';
     } else if (syncRuntime.status === 'error') {
       dot.style.backgroundColor = 'var(--error)';
-      text.textContent = `Lỗi đồng bộ Google Sheets: ${syncRuntime.lastError || 'Kiểm tra lại kết nối'}`;
+      text.textContent = `Lỗi đồng bộ ${label}: ${syncRuntime.lastError || 'Kiểm tra lại kết nối'}`;
     } else if (syncRuntime.pending) {
       dot.style.backgroundColor = 'var(--warning)';
-      text.textContent = 'Đã lưu cục bộ — đang chờ đẩy lên Google Sheets';
+      text.textContent = `Đã lưu cục bộ — đang chờ đẩy lên ${label}`;
     } else {
       dot.style.backgroundColor = 'var(--success)';
-      text.textContent = `Đồng bộ Google Sheets · Đã cập nhật${timeStr ? ` lúc ${timeStr}` : ''} (v${appData.version || 0})`;
+      text.textContent = `Đã đồng bộ ${label}${timeStr ? ` lúc ${timeStr}` : ''} · Mọi thành viên dùng chung (v${appData.version || 1})`;
     }
   }
 
-  // Cloud Sync (Google Apps Script)
+  // Cloud Sync (Built-in Vercel Cloud API & Google Apps Script)
   async function cloudFetchState(cfg) {
-    if (!cfg || cfg.provider !== 'gas') throw new Error('Chưa cấu hình Google Apps Script.');
+    if (!cfg) throw new Error('Chưa cấu hình đồng bộ đám mây.');
+    if (cfg.provider === 'vercel_api') {
+      const url = new URL(cfg.apiUrl || './api/fund', window.location.href);
+      url.searchParams.set('t', String(Date.now()));
+      const res = await fetch(url.toString(), { method: 'GET', cache: 'no-store' });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((json && (json.message || json.error)) || `HTTP ${res.status}`);
+      return json;
+    }
+    if (cfg.provider !== 'gas') throw new Error('Nhà cung cấp đồng bộ không hợp lệ.');
     const url = new URL(cfg.gasUrl);
     if (cfg.secret) url.searchParams.set('secret', cfg.secret);
     url.searchParams.set('t', String(Date.now()));
@@ -585,8 +737,22 @@
     return await res.json();
   }
 
-  async function cloudPostGas(cfg, bodyObj) {
-    if (!cfg || cfg.provider !== 'gas') throw new Error('Chưa cấu hình Google Apps Script.');
+  async function cloudPostState(cfg, bodyObj) {
+    if (!cfg) throw new Error('Chưa cấu hình đồng bộ đám mây.');
+    if (cfg.provider === 'vercel_api') {
+      const url = new URL(cfg.apiUrl || './api/fund', window.location.href);
+      const res = await fetch(url.toString(), {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyObj)
+      });
+      const json = await res.json().catch(() => null);
+      if (json && typeof json === 'object') return json;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      throw new Error('Phản hồi máy chủ không hợp lệ.');
+    }
+    if (cfg.provider !== 'gas') throw new Error('Chưa cấu hình Google Apps Script.');
     const res = await fetch(cfg.gasUrl, {
       method: 'POST',
       redirect: 'follow',
@@ -644,9 +810,10 @@
 
   let syncDebounceTimer = null;
   let syncInFlight = false;
+  let queuedPushAfterFlight = false;
 
   function triggerSyncDebounced() {
-    if (!syncConfig || !canEdit()) return;
+    if (!getActiveCloudConfig() || !canEdit()) return;
     clearTimeout(syncDebounceTimer);
     syncDebounceTimer = setTimeout(() => {
       pushToCloud({ silent: true });
@@ -654,56 +821,75 @@
   }
 
   async function pushToCloud({ silent = true, force = false } = {}) {
-    if (!syncConfig || !canEdit() || syncInFlight) return false;
+    const cfg = getActiveCloudConfig();
+    if (!cfg || !canEdit()) return false;
+    if (syncInFlight) {
+      queuedPushAfterFlight = true;
+      return false;
+    }
     if (!navigator.onLine) {
       syncRuntime.status = 'offline';
       updateSyncStatusBar();
       return false;
     }
+
     syncInFlight = true;
     syncRuntime.status = 'syncing';
     syncRuntime.lastError = '';
     updateSyncStatusBar();
 
+    const pushedSeq = localChangeSeq;
     try {
       const auth = { adminUser: adminSession.username, adminPassHash: adminSession.passHash };
-      let res = await cloudPostGas(syncConfig, {
+      let payloadData = JSON.parse(JSON.stringify(appData));
+      let res = await cloudPostState(cfg, {
         action: 'write',
         ...auth,
-        readSecret: syncConfig.secret || '',
-        baseVersion: Number(appData.version) || 0,
+        readSecret: cfg.secret || '',
+        baseVersion: Number(payloadData.version) || 0,
         force: Boolean(force),
-        data: appData
+        data: payloadData
       });
       if (!res || res.ok === false) {
         if (res && res.conflict && res.data) {
-          appData = mergeFundData(appData, res.data, res.version);
-          res = await cloudPostGas(syncConfig, {
+          const merged = mergeFundData(appData, res.data, res.version);
+          appData = merged;
+          payloadData = JSON.parse(JSON.stringify(merged));
+          res = await cloudPostState(cfg, {
             action: 'write',
             ...auth,
-            readSecret: syncConfig.secret || '',
+            readSecret: cfg.secret || '',
             baseVersion: res.version,
             force: false,
-            data: appData
+            data: payloadData
           });
           if (!res || !res.ok) throw new Error((res && res.message) || 'Xung đột dữ liệu khi đồng bộ.');
         } else {
-          throw new Error((res && (res.message || res.error)) || 'Không thể lưu lên Google Sheets.');
+          throw new Error((res && (res.message || res.error)) || `Không thể lưu lên ${getCloudProviderLabel(cfg)}.`);
         }
       }
 
-      appData.version = Number(res.version) || ((appData.version || 0) + 1);
-      appData.updatedAt = res.updatedAt || new Date().toISOString();
-      syncRuntime.pending = false;
-      syncRuntime.status = 'synced';
-      syncRuntime.lastSyncAt = new Date().toISOString();
-      lsSetJson(LS_PENDING_KEY, false);
-      idbSet('pendingSync', false);
-      lsSetJson(LS_LAST_SYNC_KEY, syncRuntime.lastSyncAt);
-      idbSet('lastSyncAt', syncRuntime.lastSyncAt);
-      persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
-      renderApp();
-      if (!silent) showToast('Đã đồng bộ dữ liệu lên Google Sheets.', 'success');
+      const nextVer = Number(res.version) || Math.max((appData.version || 0) + 1, 2);
+      appData.version = nextVer;
+
+      if (localChangeSeq === pushedSeq) {
+        appData.updatedAt = res.updatedAt || appData.updatedAt || new Date().toISOString();
+        syncRuntime.pending = false;
+        syncRuntime.status = 'synced';
+        syncRuntime.lastSyncAt = new Date().toISOString();
+        lsSetJson(LS_PENDING_KEY, false);
+        lsSetJson(LS_LOCAL_DIRTY_KEY, false);
+        idbSet('pendingSync', false);
+        lsSetJson(LS_LAST_SYNC_KEY, syncRuntime.lastSyncAt);
+        idbSet('lastSyncAt', syncRuntime.lastSyncAt);
+        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: true });
+        renderApp();
+        if (!silent) showToast(`Đã đồng bộ dữ liệu lên ${getCloudProviderLabel(cfg)}.`, 'success');
+      } else {
+        // Another local edit occurred while this push was in flight; persist new baseVersion and queue follow-up push
+        queuedPushAfterFlight = true;
+        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: true });
+      }
       return true;
     } catch (err) {
       syncRuntime.status = 'error';
@@ -713,17 +899,23 @@
       return false;
     } finally {
       syncInFlight = false;
+      if (queuedPushAfterFlight) {
+        queuedPushAfterFlight = false;
+        setTimeout(() => { pushToCloud({ silent: true }); }, 20);
+      }
     }
   }
 
   async function pullFromCloud({ silent = true } = {}) {
-    if (!syncConfig || syncInFlight) return false;
+    const cfg = getActiveCloudConfig();
+    if (!cfg || syncInFlight) return false;
     if (!navigator.onLine) {
       syncRuntime.status = 'offline';
       updateSyncStatusBar();
       return false;
     }
-    if (syncRuntime.pending && canEdit()) {
+    const hasLocalDirty = Boolean(lsGetJson(LS_LOCAL_DIRTY_KEY));
+    if ((syncRuntime.pending || hasLocalDirty) && canEdit()) {
       return await pushToCloud({ silent });
     }
 
@@ -733,9 +925,22 @@
     updateSyncStatusBar();
 
     try {
-      const res = await cloudFetchState(syncConfig);
+      const res = await cloudFetchState(cfg);
       if (!res || res.ok === false) {
-        throw new Error((res && (res.message || res.error)) || 'Không thể đọc dữ liệu từ Google Sheets.');
+        throw new Error((res && (res.message || res.error)) || `Không thể đọc dữ liệu từ ${getCloudProviderLabel(cfg)}.`);
+      }
+      if (cfg.provider === 'vercel_api' && res.configured === false) {
+        serverCloudStatus = { checked: true, configured: false, provider: 'none' };
+        builtInCloudConfig = null;
+        syncInFlight = false;
+        syncRuntime.status = 'local';
+        updateSyncStatusBar();
+        if (!silent) showToast('Máy chủ Vercel chưa gắn cơ sở dữ liệu đám mây.', 'warning');
+        return false;
+      }
+      if (cfg.provider === 'vercel_api' && res.provider) {
+        cfg.serverProvider = res.provider;
+        serverCloudStatus = { checked: true, configured: true, provider: res.provider };
       }
       if (res.empty || !res.data) {
         syncInFlight = false;
@@ -746,14 +951,28 @@
         updateSyncStatusBar();
         return true;
       }
-      const remoteVer = Number(res.version) || 0;
-      if (syncRuntime.pending && !canEdit()) {
-        appData = mergeFundData(appData, res.data, remoteVer);
-        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
-        renderApp();
-      } else if (remoteVer !== (appData.version || 0) || !silent) {
-        appData = normalizeData({ ...res.data, version: remoteVer, updatedAt: res.updatedAt || res.data.updatedAt });
-        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
+
+      const remoteVer = Number(res.version) || 1;
+      const remoteData = normalizeData({ ...res.data, version: remoteVer, updatedAt: res.updatedAt || res.data.updatedAt });
+      const remoteSig = computeDataSignature(remoteData);
+      const localSig = computeDataSignature(appData);
+      const hasNewerLocalThanV1 =
+        remoteVer <= 1 &&
+        appData.transactions.length > 0 &&
+        localSig !== remoteSig &&
+        (Date.parse(appData.updatedAt || '') || 0) > (Date.parse(remoteData.updatedAt || '') || 0);
+
+      if ((syncRuntime.pending || hasLocalDirty || hasNewerLocalThanV1) && !canEdit()) {
+        if (remoteVer <= 1) {
+          // Keep local pending Admin edits from this browser until pushed on /admin
+        } else {
+          appData = mergeFundData(appData, remoteData, remoteVer);
+          persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: true });
+          renderApp();
+        }
+      } else if (remoteSig !== localSig || remoteVer !== (appData.version || 0) || (res.updatedAt && res.updatedAt !== appData.updatedAt) || !silent) {
+        appData = remoteData;
+        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: true });
         renderApp();
       }
       syncRuntime.status = 'synced';
@@ -761,7 +980,7 @@
       lsSetJson(LS_LAST_SYNC_KEY, syncRuntime.lastSyncAt);
       idbSet('lastSyncAt', syncRuntime.lastSyncAt);
       updateSyncStatusBar();
-      if (!silent) showToast('Đã tải dữ liệu mới nhất từ Google Sheets.', 'success');
+      if (!silent) showToast(`Đã tải dữ liệu mới nhất từ ${getCloudProviderLabel(cfg)}.`, 'success');
       return true;
     } catch (err) {
       syncRuntime.status = 'error';
@@ -771,6 +990,71 @@
       return false;
     } finally {
       syncInFlight = false;
+    }
+  }
+
+  async function probeBuiltInCloudApi({ silent = true } = {}) {
+    if (syncConfig) return false;
+    if (!window.location || !/^https?:$/.test(window.location.protocol)) return false;
+    if (window.location.hostname.endsWith('.github.io')) return false;
+    try {
+      const cfg = { provider: 'vercel_api', apiUrl: './api/fund', serverProvider: '' };
+      const res = await cloudFetchState(cfg);
+      if (!res || !res.ok || !res.configured) {
+        serverCloudStatus = { checked: true, configured: false, provider: 'none' };
+        builtInCloudConfig = null;
+        return false;
+      }
+      cfg.serverProvider = res.provider || 'cloud';
+      serverCloudStatus = { checked: true, configured: true, provider: cfg.serverProvider };
+      builtInCloudConfig = cfg;
+
+      if (res.data) {
+        const remoteVer = Number(res.version) || 1;
+        const remoteData = normalizeData({ ...res.data, version: remoteVer, updatedAt: res.updatedAt || res.data.updatedAt });
+        const remoteSig = computeDataSignature(remoteData);
+        const localSig = computeDataSignature(appData);
+        const hasLocalDirty = Boolean(lsGetJson(LS_LOCAL_DIRTY_KEY) || syncRuntime.pending);
+        const hasNewerLocalThanV1 =
+          remoteVer <= 1 &&
+          appData.transactions.length > 0 &&
+          localSig !== remoteSig &&
+          (Date.parse(appData.updatedAt || '') || 0) > (Date.parse(remoteData.updatedAt || '') || 0);
+
+        if (canEdit() && (hasLocalDirty || (remoteVer === 1 && appData.transactions.length > 0 && localSig !== remoteSig))) {
+          const merged = mergeFundData(appData, remoteData, remoteVer);
+          if (computeDataSignature(merged) !== remoteSig) {
+            appData = merged;
+            syncRuntime.pending = true;
+            lsSetJson(LS_PENDING_KEY, true);
+            persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: true });
+            renderApp();
+            await pushToCloud({ silent: true });
+            return true;
+          }
+        }
+
+        if (!((hasLocalDirty || hasNewerLocalThanV1) && !canEdit() && remoteVer <= 1)) {
+          if (remoteSig !== localSig || remoteVer !== (appData.version || 0) || !syncRuntime.lastSyncAt) {
+            appData = remoteData;
+            lsSetJson(LS_LOCAL_DIRTY_KEY, false);
+            syncRuntime.pending = false;
+            lsSetJson(LS_PENDING_KEY, false);
+            persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: true });
+          }
+        }
+      }
+
+      syncRuntime.status = 'synced';
+      syncRuntime.lastSyncAt = new Date().toISOString();
+      lsSetJson(LS_LAST_SYNC_KEY, syncRuntime.lastSyncAt);
+      idbSet('lastSyncAt', syncRuntime.lastSyncAt);
+      syncRuntime.loadingInitial = false;
+      renderApp();
+      if (!silent) showToast(`Đã đồng bộ từ ${getCloudProviderLabel(cfg)}.`, 'success');
+      return true;
+    } catch (err) {
+      return false;
     }
   }
 
@@ -916,7 +1200,7 @@
         if (thu > 0) {
           order++;
           transactions.push({
-            id: `gs-${sheetName.replace(/\D/g, '') || sIdx}-r${i + 1}`,
+            id: `gs-${sheetName.replace(/\D/g, '') || sIdx}-r${i + 1}${chi > 0 ? '-in' : ''}`,
             type: 'income',
             date: dInfo.iso,
             category: classifyIncomeClient(title, note),
@@ -934,7 +1218,7 @@
         if (chi > 0) {
           order++;
           transactions.push({
-            id: `gs-${sheetName.replace(/\D/g, '') || sIdx}-r${i + 1}`,
+            id: `gs-${sheetName.replace(/\D/g, '') || sIdx}-r${i + 1}${thu > 0 ? '-out' : ''}`,
             type: 'expense',
             date: dInfo.iso,
             category: classifyExpenseClient(title, note),
@@ -1148,7 +1432,7 @@
     const initialTitle = existing ? existing.title : (prefillPlan ? `Chi: ${prefillPlan.title}` : '');
     const initialCategory = existing ? existing.category : (prefillPlan ? prefillPlan.category : (currentType === 'income' ? INCOME_CATEGORIES[0] : EXPENSE_CATEGORIES[0]));
     const initialDate = existing ? existing.date : getTodayISO();
-    const initialAmount = existing ? existing.amount : (prefillPlan ? Math.max(0, prefillPlan.plannedAmount - getPlanActualAmount(prefillPlan.id)) : '');
+    const initialAmount = existing ? existing.amount : (prefillPlan ? Math.max(0, prefillPlan.plannedAmount - getPlanActualAmount(prefillPlan.id)) : 0);
     const initialPerson = existing ? existing.person : (prefillPlan ? prefillPlan.owner : '');
     const initialMethod = existing ? existing.method : 'bank';
     const initialNote = existing ? existing.note : '';
@@ -1192,7 +1476,7 @@
               <label for="tx-amount" class="text-xs font-medium text-muted">Số tiền (VNĐ) <span class="text-error">*</span></label>
               <span id="tx-amount-preview" class="text-xs font-medium text-primary tabular-nums">${initialAmount ? formatCurrency(initialAmount) : '0 ₫'}</span>
             </div>
-            <input id="tx-amount" type="number" min="1000" step="1000" value="${escapeHtml(initialAmount)}" placeholder="Nhập số tiền..." class="field-control tabular-nums" required />
+            <input id="tx-amount" type="text" inputmode="numeric" autocomplete="off" value="${escapeHtml(formatAmountInput(initialAmount))}" placeholder="VD: 500.000 hoặc 1.500.000" class="field-control tabular-nums" required />
             <p id="tx-amount-err" class="hidden text-xs text-error"></p>
           </div>
         </div>
@@ -1203,6 +1487,7 @@
           <button type="button" data-quick-amt="200000" class="btn btn-secondary btn-sm tabular-nums">+200k</button>
           <button type="button" data-quick-amt="500000" class="btn btn-secondary btn-sm tabular-nums">+500k</button>
           <button type="button" data-quick-amt="1000000" class="btn btn-secondary btn-sm tabular-nums">+1tr</button>
+          <button type="button" id="tx-amount-clear" class="btn btn-ghost btn-sm">Đặt lại</button>
         </div>
 
         <div class="form-grid-2">
@@ -1250,6 +1535,7 @@
     const categorySelect = document.getElementById('tx-category');
     const amountInput = document.getElementById('tx-amount');
     const amountPreview = document.getElementById('tx-amount-preview');
+    const amountErr = document.getElementById('tx-amount-err');
     const personLabel = document.getElementById('tx-person-label');
     const planWrap = document.getElementById('tx-plan-link-wrap');
     const linkedPlanSelect = document.getElementById('tx-linked-plan');
@@ -1277,19 +1563,26 @@
       });
     });
 
-    amountInput.addEventListener('input', () => {
-      amountPreview.textContent = formatCurrency(Number(amountInput.value) || 0);
-    });
+    attachCurrencyInputBehavior(amountInput, amountPreview, amountErr);
 
     form.querySelectorAll('[data-quick-amt]').forEach(btn => {
       btn.addEventListener('click', () => {
-        const cur = Math.max(0, Number(amountInput.value) || 0);
-        const next = cur + (Number(btn.getAttribute('data-quick-amt')) || 0);
-        amountInput.value = String(next);
+        const cur = parseAmountInput(amountInput.value);
+        const next = cur + parseAmountInput(btn.getAttribute('data-quick-amt'));
+        amountInput.value = formatAmountInput(next);
         amountPreview.textContent = formatCurrency(next);
-        document.getElementById('tx-amount-err').classList.add('hidden');
+        amountErr.classList.add('hidden');
       });
     });
+
+    const clearAmtBtn = document.getElementById('tx-amount-clear');
+    if (clearAmtBtn) {
+      clearAmtBtn.addEventListener('click', () => {
+        amountInput.value = '';
+        amountPreview.textContent = '0 ₫';
+        amountInput.focus();
+      });
+    }
 
     linkedPlanSelect.addEventListener('change', () => {
       markCompleteWrap.className = linkedPlanSelect.value ? 'flex-row text-xs' : 'hidden';
@@ -1298,11 +1591,10 @@
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const title = document.getElementById('tx-title').value.trim();
-      const amount = Math.round(Number(amountInput.value) || 0);
+      const amount = parseAmountInput(amountInput.value);
       const dateVal = document.getElementById('tx-date').value;
       const date = isValidDateStr(dateVal) ? dateVal : getTodayISO();
       const titleErr = document.getElementById('tx-title-err');
-      const amountErr = document.getElementById('tx-amount-err');
 
       let valid = true;
       if (!title) {
@@ -1359,7 +1651,14 @@
       persistDataLocally(appData);
       closeModal();
       renderApp();
-      showToast(existing ? 'Đã cập nhật giao dịch.' : 'Đã ghi nhận giao dịch mới.', 'success');
+      const afterStats = getFinancialSummary();
+      const signedAmt = `${currentType === 'income' ? '+' : '−'}${formatCurrency(amount)}`;
+      showToast(
+        existing
+          ? `Đã cập nhật giao dịch (${signedAmt}) · Số dư mới: ${formatCurrency(afterStats.currentBalance)}`
+          : `Đã ghi nhận khoản ${currentType === 'income' ? 'thu' : 'chi'} ${signedAmt} · Số dư mới: ${formatCurrency(afterStats.currentBalance)}`,
+        'success'
+      );
     });
   }
 
@@ -1401,12 +1700,13 @@
             <label for="plan-amount" class="text-xs font-medium text-muted">Ngân sách dự kiến (VNĐ) <span class="text-error">*</span></label>
             <span id="plan-amount-preview" class="text-xs font-medium text-primary tabular-nums">${existing ? formatCurrency(existing.plannedAmount) : '0 ₫'}</span>
           </div>
-          <input id="plan-amount" type="number" min="1000" step="1000" value="${escapeHtml(existing ? existing.plannedAmount : '')}" placeholder="Nhập số tiền dự kiến..." class="field-control tabular-nums" required />
+          <input id="plan-amount" type="text" inputmode="numeric" autocomplete="off" value="${escapeHtml(existing ? formatAmountInput(existing.plannedAmount) : '')}" placeholder="VD: 2.000.000" class="field-control tabular-nums" required />
           <div class="flex-wrap-row">
             <button type="button" data-plan-quick="500000" class="btn btn-secondary btn-sm tabular-nums">+500k</button>
             <button type="button" data-plan-quick="1000000" class="btn btn-secondary btn-sm tabular-nums">+1tr</button>
             <button type="button" data-plan-quick="2000000" class="btn btn-secondary btn-sm tabular-nums">+2tr</button>
             <button type="button" data-plan-quick="5000000" class="btn btn-secondary btn-sm tabular-nums">+5tr</button>
+            <button type="button" id="plan-amount-clear" class="btn btn-ghost btn-sm">Đặt lại</button>
           </div>
           <p id="plan-amount-err" class="hidden text-xs text-error"></p>
         </div>
@@ -1452,27 +1752,34 @@
     const form = document.getElementById('plan-form');
     const amountInput = document.getElementById('plan-amount');
     const amountPreview = document.getElementById('plan-amount-preview');
+    const amountErr = document.getElementById('plan-amount-err');
 
-    amountInput.addEventListener('input', () => {
-      amountPreview.textContent = formatCurrency(Number(amountInput.value) || 0);
-    });
+    attachCurrencyInputBehavior(amountInput, amountPreview, amountErr);
 
     form.querySelectorAll('[data-plan-quick]').forEach(btn => {
       btn.addEventListener('click', () => {
-        const cur = Math.max(0, Number(amountInput.value) || 0);
-        const next = cur + (Number(btn.getAttribute('data-plan-quick')) || 0);
-        amountInput.value = String(next);
+        const cur = parseAmountInput(amountInput.value);
+        const next = cur + parseAmountInput(btn.getAttribute('data-plan-quick'));
+        amountInput.value = formatAmountInput(next);
         amountPreview.textContent = formatCurrency(next);
-        document.getElementById('plan-amount-err').classList.add('hidden');
+        amountErr.classList.add('hidden');
       });
     });
+
+    const clearPlanAmtBtn = document.getElementById('plan-amount-clear');
+    if (clearPlanAmtBtn) {
+      clearPlanAmtBtn.addEventListener('click', () => {
+        amountInput.value = '';
+        amountPreview.textContent = '0 ₫';
+        amountInput.focus();
+      });
+    }
 
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const title = document.getElementById('plan-title').value.trim();
-      const plannedAmount = Math.round(Number(amountInput.value) || 0);
+      const plannedAmount = parseAmountInput(amountInput.value);
       const titleErr = document.getElementById('plan-title-err');
-      const amountErr = document.getElementById('plan-amount-err');
 
       let valid = true;
       if (!title) {
@@ -1533,7 +1840,8 @@
         appData.deletedTxIds[txId] = Date.now();
         persistDataLocally(appData);
         renderApp();
-        showToast('Đã xóa giao dịch.', 'info');
+        const afterStats = getFinancialSummary();
+        showToast(`Đã xóa "${tx.title}" · Số dư hiện tại: ${formatCurrency(afterStats.currentBalance)}`, 'info');
       }
     });
   }
@@ -1726,9 +2034,8 @@
     }
     const sortedMonths = Array.from(monthMap.values()).sort((a, b) => a.month.localeCompare(b.month));
     const last6Months = sortedMonths.slice(-6);
-    const activeOverviewData = uiState.hoveredOverviewMonth
-      ? last6Months.find(m => m.month === uiState.hoveredOverviewMonth)
-      : last6Months[last6Months.length - 1];
+    const activeOverviewData = (uiState.hoveredOverviewMonth && last6Months.find(m => m.month === uiState.hoveredOverviewMonth))
+      || last6Months[last6Months.length - 1];
 
     const upcomingPlans = appData.plans
       .filter(p => ACTIVE_PLAN_STATUSES.includes(p.status))
@@ -1740,6 +2047,9 @@
     const coverageRatio = stats.currentBalance > 0
       ? Math.min(100, Math.round((stats.activeRemainingPlanned / stats.currentBalance) * 100))
       : (stats.activeRemainingPlanned > 0 ? 100 : 0);
+    const commitmentPct = stats.activeRemainingPlanned <= 0
+      ? 0
+      : (stats.currentBalance > 0 ? Math.round((stats.activeRemainingPlanned / stats.currentBalance) * 100) : 100);
     const isHealthy = stats.projectedBalance >= 0;
 
     return `
@@ -1802,7 +2112,7 @@
             </p>
           </div>
           <span class="text-xs text-muted tabular-nums">
-            Tỷ lệ cam kết chi: <strong>${stats.currentBalance > 0 ? Math.round((stats.activeRemainingPlanned / stats.currentBalance) * 100) : 100}%</strong>
+            Tỷ lệ cam kết chi: <strong>${commitmentPct}%</strong>
           </span>
         </div>
         <div class="progress-track">
@@ -1892,7 +2202,7 @@
         <div class="flex-between">
           <div>
             <h2 class="section-title">Giao dịch gần đây</h2>
-            <p class="text-xs text-muted">6 khoản thu chi mới nhất theo Google Sheet Tiền quỹ phòng</p>
+            <p class="text-xs text-muted">6 khoản thu chi mới nhất của quỹ</p>
           </div>
           <button type="button" data-goto-tab="transactions" class="btn btn-ghost btn-sm text-primary">Xem toàn bộ sổ thu chi →</button>
         </div>
@@ -2426,9 +2736,8 @@
       mMap.get(mk).planned += p.plannedAmount;
     });
     const monthlyRows = Array.from(mMap.values()).sort((a, b) => a.month.localeCompare(b.month));
-    const activeBarMonth = uiState.hoveredMonthKey
-      ? monthlyRows.find(m => m.month === uiState.hoveredMonthKey)
-      : monthlyRows[monthlyRows.length - 1];
+    const activeBarMonth = (uiState.hoveredMonthKey && monthlyRows.find(m => m.month === uiState.hoveredMonthKey))
+      || monthlyRows[monthlyRows.length - 1];
 
     const donutType = uiState.reportDonutType;
     const catMap = new Map();
@@ -2464,6 +2773,8 @@
       return { ...r, runningBalance };
     });
 
+    const earliestReportYear = availableYears.length ? availableYears[availableYears.length - 1] : '2024';
+    const latestReportYear = availableYears.length ? availableYears[0] : getTodayISO().slice(0, 4);
     const quarterOptions = availableYears.flatMap(y => [
       { value: `quarter:${y}-4`, label: `Quý 4/${y} (T10–T12)` },
       { value: `quarter:${y}-3`, label: `Quý 3/${y} (T7–T9)` },
@@ -2476,7 +2787,7 @@
         <div class="flex-wrap-row">
           <label for="report-period-select" class="text-xs font-medium text-muted">Kỳ báo cáo:</label>
           <select id="report-period-select" class="field-control" style="width:auto;">
-            <option value="all" ${period === 'all' ? 'selected' : ''}>Tất cả dữ liệu (2024 – 2026)</option>
+            <option value="all" ${period === 'all' ? 'selected' : ''}>Tất cả dữ liệu (${escapeHtml(earliestReportYear)} – ${escapeHtml(latestReportYear)})</option>
             ${availableYears.map(y => `<option value="year:${escapeHtml(y)}" ${period === `year:${y}` ? 'selected' : ''}>Năm ${escapeHtml(y)}</option>`).join('')}
             ${quarterOptions.map(q => `<option value="${escapeHtml(q.value)}" ${period === q.value ? 'selected' : ''}>${escapeHtml(q.label)}</option>`).join('')}
             ${availableMonths.map(m => `<option value="${escapeHtml(m)}" ${period === m ? 'selected' : ''}>${escapeHtml(formatMonthFull(m))}</option>`).join('')}
@@ -2693,8 +3004,47 @@
     const stats = getFinancialSummary();
     const gasUrl = syncConfig ? syncConfig.gasUrl : '';
     const gasSecret = syncConfig ? syncConfig.secret : '';
+    const isVercelCloudActive = Boolean(builtInCloudConfig && builtInCloudConfig.provider === 'vercel_api');
+    const isGasActive = Boolean(syncConfig && syncConfig.provider === 'gas');
 
     return `
+      <!-- Multi-User Cloud Sync Status -->
+      <section class="surface-card card-pad stack-sm">
+        <div class="flex-between">
+          <div>
+            <div class="flex-wrap-row">
+              <h2 class="section-title">Đồng bộ đa thiết bị cho mọi thành viên (Vercel Cloud)</h2>
+              ${isVercelCloudActive
+                ? `<span class="badge badge-success">Đang bật · ${escapeHtml(getCloudProviderLabel(builtInCloudConfig))}</span>`
+                : (isGasActive
+                  ? '<span class="badge badge-success">Đang dùng Google Apps Script</span>'
+                  : '<span class="badge badge-warning">Chưa bật cơ sở dữ liệu dùng chung</span>'
+                )
+              }
+            </div>
+            <p class="text-xs text-muted" style="margin-top:4px;">
+              ${isVercelCloudActive
+                ? 'Mọi khoản Thu/Chi và Dự chi bạn tạo tự động lưu lên máy chủ Vercel và đồng bộ tức thì sang máy tính & điện thoại của toàn bộ thành viên khác.'
+                : 'Hiện trình duyệt chỉ lưu dữ liệu cục bộ trên thiết bị này. Để các thành viên khác xem được ngay khoản vừa tạo, hãy gắn miễn phí Upstash Redis trên Vercel (30 giây) hoặc gắn link Google Apps Script bên dưới.'
+              }
+            </p>
+          </div>
+          <div class="flex-row">
+            <button type="button" id="admin-cloud-recheck-btn" class="btn btn-secondary btn-sm">Kiểm tra &amp; Đồng bộ ngay</button>
+          </div>
+        </div>
+        ${!isVercelCloudActive && !isGasActive ? `
+          <div class="surface-subtle stack-xs" style="padding:12px;">
+            <div class="text-xs font-semibold">Cách bật đồng bộ tự động trên Vercel (Miễn phí, làm 1 lần):</div>
+            <ol class="text-xs text-muted" style="margin:0;padding-left:18px;line-height:1.6;">
+              <li>Vào Dashboard project <strong>quy-khoi-bao-hanh-bravo-web</strong> trên Vercel → chọn tab <strong>Storage</strong>.</li>
+              <li>Bấm <strong>Create Database</strong> → chọn <strong>Upstash Redis</strong> (gói Free) → bấm <strong>Connect</strong> vào project này.</li>
+              <li>Chọn tab <strong>Deployments</strong> → bấm <strong>Redeploy</strong> 1 lần là xong — toàn bộ trang công khai và trang Admin sẽ tự động đồng bộ!</li>
+            </ol>
+          </div>
+        ` : ''}
+      </section>
+
       <!-- Source Spreadsheet & Live Sync -->
       <section class="surface-card card-pad stack-md">
         <div class="flex-between">
@@ -2977,6 +3327,9 @@
   function renderShellHtml() {
     const stats = getFinancialSummary();
     const editMode = canEdit();
+    const txYears = appData.transactions.map(t => getYearKey(t.date)).filter(Boolean).sort();
+    const minYear = txYears.length ? txYears[0] : '2024';
+    const maxYear = stats.latestYear || getTodayISO().slice(0, 4);
 
     return `
       <div class="app-shell">
@@ -2997,7 +3350,7 @@
                     : '<span class="badge badge-muted">Chế độ xem công khai</span>'
                   }
                 </div>
-                <p class="brand-subtitle">Nguồn dữ liệu: Google Sheet Tiền quỹ phòng (2024 – 2026) · Thu Chi, Dự chi &amp; Báo cáo</p>
+                <p class="brand-subtitle">Nguồn dữ liệu: Google Sheet Tiền quỹ phòng (${escapeHtml(minYear)} – ${escapeHtml(maxYear)}) · Thu Chi, Dự chi &amp; Báo cáo</p>
               </div>
             </div>
 
@@ -3028,8 +3381,8 @@
               <span id="sync-status-text" class="truncate">Đang kiểm tra trạng thái lưu trữ...</span>
             </div>
             <div class="sync-status-actions">
-              <button id="sync-now-btn" type="button" class="btn btn-secondary btn-sm ${syncConfig ? '' : 'hidden'}">Đồng bộ ngay</button>
-              ${editMode ? `<button id="goto-admin-sync-btn" type="button" class="btn btn-secondary btn-sm">Cài đặt Google Sheet</button>` : ''}
+              <button id="sync-now-btn" type="button" class="btn btn-secondary btn-sm ${getActiveCloudConfig() ? '' : 'hidden'}">Đồng bộ ngay</button>
+              ${editMode ? `<button id="goto-admin-sync-btn" type="button" class="btn btn-secondary btn-sm">Cài đặt đồng bộ</button>` : ''}
             </div>
           </div>
 
@@ -3112,11 +3465,12 @@
           candidateHash === adminCred.passHash
         );
 
-        if (syncConfig && navigator.onLine) {
+        const activeCfg = getActiveCloudConfig();
+        if (activeCfg && navigator.onLine) {
           submitBtn.disabled = true;
           submitBtn.textContent = 'Đang xác thực...';
           try {
-            const res = await cloudPostGas(syncConfig, {
+            const res = await cloudPostState(activeCfg, {
               action: 'verify_admin',
               adminUser: username,
               adminPassHash: candidateHash
@@ -3162,6 +3516,17 @@
 
         renderApp();
         showToast(`Đăng nhập thành công (${adminSession.username}).`, 'success');
+
+        const postLoginCfg = getActiveCloudConfig();
+        if (postLoginCfg && navigator.onLine) {
+          if (syncRuntime.pending || lsGetJson(LS_LOCAL_DIRTY_KEY)) {
+            pushToCloud({ silent: true });
+          } else {
+            pullFromCloud({ silent: true });
+          }
+        } else if (!postLoginCfg) {
+          probeBuiltInCloudApi({ silent: true });
+        }
       });
     }
   }
@@ -3325,6 +3690,21 @@
     }
 
     if (uiState.activeTab === 'admin' && canEdit()) {
+      const cloudRecheckBtn = document.getElementById('admin-cloud-recheck-btn');
+      if (cloudRecheckBtn) {
+        cloudRecheckBtn.addEventListener('click', async () => {
+          if (syncConfig) {
+            if (syncRuntime.pending || lsGetJson(LS_LOCAL_DIRTY_KEY)) await pushToCloud({ silent: false });
+            else await pullFromCloud({ silent: false });
+            return;
+          }
+          const ok = await probeBuiltInCloudApi({ silent: false });
+          if (!ok) {
+            showToast('Chưa phát hiện cơ sở dữ liệu đám mây trên Vercel. Hãy làm theo 3 bước ở khung hướng dẫn hoặc gắn link Google Apps Script.', 'warning');
+          }
+        });
+      }
+
       const gasFeedback = document.getElementById('admin-gas-feedback');
       const setGasFeedback = (msg, isErr = false) => {
         if (!gasFeedback) return;
@@ -3369,7 +3749,7 @@
         }
         setGasFeedback('Đang kiểm tra kết nối Google Apps Script...');
         try {
-          const authCheck = await cloudPostGas(cfg, {
+          const authCheck = await cloudPostState(cfg, {
             action: 'verify_admin',
             adminUser: adminSession.username,
             adminPassHash: adminSession.passHash
@@ -3388,11 +3768,30 @@
             setGasFeedback('Kết nối thành công! Đã đẩy dữ liệu hiện tại lên Google Sheet.');
           } else {
             const cloudVer = Number(res.version) || 1;
-            appData = normalizeData({ ...res.data, version: cloudVer, updatedAt: res.updatedAt || res.data.updatedAt });
+            const remoteData = normalizeData({ ...res.data, version: cloudVer, updatedAt: res.updatedAt || res.data.updatedAt });
+            const hasLocalDirty = Boolean(lsGetJson(LS_LOCAL_DIRTY_KEY) || syncRuntime.pending);
+            const remoteSig = computeDataSignature(remoteData);
+            const localSig = computeDataSignature(appData);
+
+            if (hasLocalDirty || (cloudVer === 1 && appData.transactions.length > 0 && localSig !== remoteSig)) {
+              const merged = mergeFundData(appData, remoteData, cloudVer);
+              appData = merged;
+              if (computeDataSignature(merged) !== remoteSig) {
+                syncRuntime.pending = true;
+                persistDataLocally(appData, { markUpdated: false, scheduleCloud: false });
+                renderApp();
+                await pushToCloud({ silent: true });
+                setGasFeedback(`Đã gộp dữ liệu và đẩy lên Google Sheets (v${appData.version}).`);
+                return;
+              }
+            } else {
+              appData = remoteData;
+            }
             syncRuntime.status = 'synced';
             syncRuntime.pending = false;
             syncRuntime.lastSyncAt = new Date().toISOString();
             lsSetJson(LS_PENDING_KEY, false);
+            lsSetJson(LS_LOCAL_DIRTY_KEY, false);
             idbSet('pendingSync', false);
             persistDataLocally(appData, { markUpdated: false, scheduleCloud: false });
             renderApp();
@@ -3407,6 +3806,7 @@
       if (pullBtn) {
         pullBtn.addEventListener('click', async () => {
           syncRuntime.pending = false;
+          lsSetJson(LS_LOCAL_DIRTY_KEY, false);
           const ok = await pullFromCloud({ silent: false });
           if (ok) setGasFeedback(`Đã tải bản mới nhất (v${appData.version}).`);
         });
@@ -3424,6 +3824,7 @@
       if (discBtn) {
         discBtn.addEventListener('click', () => {
           persistSyncConfig(null);
+          probeBuiltInCloudApi({ silent: true });
           renderApp();
           showToast('Đã ngắt kết nối Google Apps Script.', 'info');
         });
@@ -3565,16 +3966,17 @@
         }
 
         const nextHash = hashAdminCredential(adminSession.username, newPass);
-        if (syncConfig && navigator.onLine) {
+        const activeCfg = getActiveCloudConfig();
+        if (activeCfg && navigator.onLine) {
           try {
-            const res = await cloudPostGas(syncConfig, {
+            const res = await cloudPostState(activeCfg, {
               action: 'change_password',
               adminUser: adminSession.username,
               adminPassHash: curHash,
               newAdminPassHash: nextHash
             });
             if (!res || res.ok === false) {
-              throw new Error((res && res.message) || 'Không cập nhật được mật khẩu trên Google Sheets.');
+              throw new Error((res && res.message) || `Không cập nhật được mật khẩu trên ${getCloudProviderLabel(activeCfg)}.`);
             }
           } catch (err) {
             setFb(`Lỗi đồng bộ mật khẩu: ${err.message}`, true);
@@ -3620,7 +4022,7 @@
     const syncNowBtn = document.getElementById('sync-now-btn');
     if (syncNowBtn) {
       syncNowBtn.addEventListener('click', () => {
-        if (syncRuntime.pending && canEdit()) pushToCloud({ silent: false });
+        if ((syncRuntime.pending || lsGetJson(LS_LOCAL_DIRTY_KEY)) && canEdit()) pushToCloud({ silent: false });
         else pullFromCloud({ silent: false });
       });
     }
@@ -3628,10 +4030,14 @@
     const publicRefreshBtn = document.getElementById('public-refresh-btn');
     if (publicRefreshBtn) {
       publicRefreshBtn.addEventListener('click', async () => {
-        if (syncConfig) {
+        const activeCfg = getActiveCloudConfig();
+        if (activeCfg) {
           await pullFromCloud({ silent: false });
           return;
         }
+        const foundCloud = await probeBuiltInCloudApi({ silent: false });
+        if (foundCloud) return;
+
         const lsData = lsGetJson(LS_DATA_KEY);
         const idbData = await idbGet('state');
         const lsTs = lsData ? (Date.parse(lsData.updatedAt || '') || 0) : 0;
@@ -3773,33 +4179,45 @@
     }
   });
 
-  window.addEventListener('online', () => {
-    refreshFromLocalStorageIfNewer();
-    if (syncConfig) {
-      if (syncRuntime.pending && canEdit()) pushToCloud({ silent: true });
+  function handleAppResumeOrSync() {
+    refreshFromLocalStores({ forceOnSigChange: true });
+    const activeCfg = getActiveCloudConfig();
+    if (activeCfg) {
+      if ((syncRuntime.pending || lsGetJson(LS_LOCAL_DIRTY_KEY)) && canEdit()) pushToCloud({ silent: true });
       else pullFromCloud({ silent: true });
     } else {
       updateSyncStatusBar();
+      probeBuiltInCloudApi({ silent: true });
+    }
+  }
+
+  window.addEventListener('online', handleAppResumeOrSync);
+  window.addEventListener('offline', updateSyncStatusBar);
+  window.addEventListener('focus', handleAppResumeOrSync);
+  window.addEventListener('pageshow', handleAppResumeOrSync);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      handleAppResumeOrSync();
     }
   });
 
-  window.addEventListener('offline', updateSyncStatusBar);
-
   window.addEventListener('storage', (e) => {
     if (e.key === LS_DATA_KEY) {
-      refreshFromLocalStorageIfNewer();
+      refreshFromLocalStorageIfNewer({ forceOnSigChange: true });
     } else if (e.key === LS_SYNC_CONFIG_KEY) {
       syncConfig = normalizeSyncConfig(lsGetJson(LS_SYNC_CONFIG_KEY)) ||
         (DEFAULT_CLOUD_SYNC_URL ? normalizeSyncConfig({ provider: 'gas', gasUrl: DEFAULT_CLOUD_SYNC_URL, secret: '' }) : null);
       updateSyncStatusBar();
-      if (syncConfig) pullFromCloud({ silent: true });
+      const activeCfg = getActiveCloudConfig();
+      if (activeCfg) pullFromCloud({ silent: true });
     }
   });
 
   if (fundChannel) {
     fundChannel.onmessage = (e) => {
       if (e && e.data && e.data.kind === 'data') {
-        refreshFromLocalStorageIfNewer();
+        refreshFromLocalStorageIfNewer({ forceOnSigChange: true });
       } else if (e && e.data && e.data.kind === 'syncConfig') {
         syncConfig = normalizeSyncConfig(lsGetJson(LS_SYNC_CONFIG_KEY)) ||
           (DEFAULT_CLOUD_SYNC_URL ? normalizeSyncConfig({ provider: 'gas', gasUrl: DEFAULT_CLOUD_SYNC_URL, secret: '' }) : null);
@@ -3808,32 +4226,21 @@
     };
   }
 
-  window.addEventListener('focus', () => {
-    refreshFromLocalStorageIfNewer();
-    if (syncConfig) {
-      if (syncRuntime.pending && canEdit()) pushToCloud({ silent: true });
-      else pullFromCloud({ silent: true });
-    }
-  });
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      refreshFromLocalStorageIfNewer();
-      if (syncConfig) {
-        if (syncRuntime.pending && canEdit()) pushToCloud({ silent: true });
-        else pullFromCloud({ silent: true });
-      }
-    }
-  });
-
+  let pollTick = 0;
   setInterval(() => {
-    if (document.visibilityState === 'visible' && syncConfig && navigator.onLine) {
-      if (syncRuntime.pending && canEdit()) pushToCloud({ silent: true });
-      else pullFromCloud({ silent: true });
+    pollTick++;
+    if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+    const activeCfg = getActiveCloudConfig();
+    if (!activeCfg) {
+      if (pollTick % 3 === 0) probeBuiltInCloudApi({ silent: true });
+      return;
     }
-  }, 30000);
+    if (activeCfg.provider === 'gas' && pollTick % 2 !== 0) return;
+    if ((syncRuntime.pending || lsGetJson(LS_LOCAL_DIRTY_KEY)) && canEdit()) pushToCloud({ silent: true });
+    else pullFromCloud({ silent: true });
+  }, 10000);
 
-  // Startup Hydration: Share Link -> IndexedDB Recovery -> Real Google Sheet Snapshot -> Cloud Sync
+  // Startup Hydration: Share Link -> IndexedDB Recovery -> Cloud API / Real Google Sheet Snapshot
   async function bootstrapApp() {
     renderApp();
 
@@ -3911,15 +4318,17 @@
       syncRuntime.loadingInitial = false;
       renderApp();
     } else {
-      // First load with no v3 data anywhere: load real Google Sheet data from ./data/fund-data.json
+      // First load with no v3 data anywhere: load from Cloud API first, then fallback to real Google Sheet snapshot
       let loadedFromCloud = false;
       if (importedShareCfg || syncConfig) {
         syncRuntime.pending = false;
         loadedFromCloud = await pullFromCloud({ silent: true });
+      } else {
+        loadedFromCloud = await probeBuiltInCloudApi({ silent: true });
       }
       if (!loadedFromCloud || appData.transactions.length === 0) {
         try {
-          const res = await fetch('./data/fund-data.json?v=3');
+          const res = await fetch('./data/fund-data.json?v=20261216c');
           if (res.ok) {
             const snapshot = await res.json();
             appData = normalizeData(snapshot);
@@ -3940,12 +4349,15 @@
     if (importedShareCfg) {
       syncRuntime.pending = false;
       lsSetJson(LS_PENDING_KEY, false);
+      lsSetJson(LS_LOCAL_DIRTY_KEY, false);
       idbSet('pendingSync', false);
       const ok = await pullFromCloud({ silent: true });
       if (ok) showToast('Đã kết nối và đồng bộ dữ liệu Google Sheet của khối!', 'success');
     } else if (syncConfig) {
-      if (syncRuntime.pending && canEdit()) await pushToCloud({ silent: true });
+      if ((syncRuntime.pending || lsGetJson(LS_LOCAL_DIRTY_KEY)) && canEdit()) await pushToCloud({ silent: true });
       else await pullFromCloud({ silent: true });
+    } else {
+      await probeBuiltInCloudApi({ silent: true });
     }
   }
 
