@@ -16,6 +16,7 @@
 
   const SOURCE_SHEET_ID = '1OxxI96ZBoqeqzt8EiXNgD2MAJ3al3W9qk8YYegD2TTE';
   const SOURCE_SHEET_URL = `https://docs.google.com/spreadsheets/d/${SOURCE_SHEET_ID}/edit`;
+  const DEFAULT_CLOUD_SYNC_URL = '';
 
   const HASH_PREFIX = 'bravo-bh-admin-v1:';
   const DEFAULT_ADMIN_USERNAME = 'Tiendtt';
@@ -319,7 +320,8 @@
     return ls ? normalizeData(ls) : createEmptyFundData();
   })();
 
-  let syncConfig = normalizeSyncConfig(lsGetJson(LS_SYNC_CONFIG_KEY));
+  let syncConfig = normalizeSyncConfig(lsGetJson(LS_SYNC_CONFIG_KEY)) ||
+    (DEFAULT_CLOUD_SYNC_URL ? normalizeSyncConfig({ provider: 'gas', gasUrl: DEFAULT_CLOUD_SYNC_URL, secret: '' }) : null);
   let autoSaveFileHandle = null;
   let fullGasCodeCache = null;
 
@@ -445,7 +447,22 @@
     return JSON.parse(new TextDecoder().decode(bytes));
   }
 
-  // Persistence Helpers
+  // Persistence Helpers & Cross-Tab Sync
+  let fundChannel = null;
+  try {
+    if ('BroadcastChannel' in window) {
+      fundChannel = new BroadcastChannel('bravo_fund_channel_v3');
+    }
+  } catch (err) {}
+
+  let warnedStorageBlocked = false;
+
+  function broadcastLocalChange(kind = 'data') {
+    try {
+      if (fundChannel) fundChannel.postMessage({ kind, ts: Date.now() });
+    } catch (err) {}
+  }
+
   async function writeLocalBackupFileIfAttached(data) {
     if (!autoSaveFileHandle) return;
     try {
@@ -457,13 +474,21 @@
     }
   }
 
-  function persistDataLocally(data, { markUpdated = true, scheduleCloud = true } = {}) {
+  function persistDataLocally(data, { markUpdated = true, scheduleCloud = true, broadcast = true } = {}) {
     if (markUpdated) {
-      data.updatedAt = new Date().toISOString();
+      const prevMs = Date.parse(data.updatedAt || '') || 0;
+      data.updatedAt = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
     }
-    lsSetJson(LS_DATA_KEY, data);
+    const lsOk = lsSetJson(LS_DATA_KEY, data);
+    if (!lsOk && !warnedStorageBlocked) {
+      warnedStorageBlocked = true;
+      showToast('Trình duyệt đang hạn chế localStorage, hệ thống tự chuyển sang lưu qua IndexedDB.', 'warning');
+    }
     idbSet('state', data);
     writeLocalBackupFileIfAttached(data);
+    if (broadcast) {
+      broadcastLocalChange('data');
+    }
 
     if (scheduleCloud && syncConfig && canEdit()) {
       syncRuntime.pending = true;
@@ -485,7 +510,23 @@
       lsSetJson(LS_PENDING_KEY, false);
       idbSet('pendingSync', false);
     }
+    broadcastLocalChange('syncConfig');
     updateSyncStatusBar();
+  }
+
+  function refreshFromLocalStorageIfNewer() {
+    const lsData = lsGetJson(LS_DATA_KEY);
+    if (!lsData || typeof lsData !== 'object') return false;
+    const nextTs = Date.parse(lsData.updatedAt || '') || 0;
+    const curTs = Date.parse(appData.updatedAt || '') || 0;
+    const hasNewData = nextTs > curTs || (curTs === 0 && Array.isArray(lsData.transactions) && lsData.transactions.length > 0);
+    if (hasNewData) {
+      appData = normalizeData(lsData);
+      syncRuntime.loadingInitial = false;
+      renderApp();
+      return true;
+    }
+    return false;
   }
 
   function updateSyncStatusBar() {
@@ -504,7 +545,11 @@
 
     if (!syncConfig) {
       dot.style.backgroundColor = 'var(--success)';
-      text.textContent = `Dữ liệu Google Sheet Tiền quỹ phòng · Lưu bền vững (IndexedDB + LocalStorage)${autoSaveFileHandle ? ' · Tự ghi file JSON' : ''}`;
+      if (IS_ADMIN) {
+        text.textContent = `Lưu cục bộ trên trình duyệt này · Gắn Google Apps Script để đồng bộ sang điện thoại & máy khác${autoSaveFileHandle ? ' · Tự ghi file JSON' : ''}`;
+      } else {
+        text.textContent = 'Dữ liệu Google Sheet Tiền quỹ phòng · Tự cập nhật từ trình duyệt này';
+      }
       return;
     }
 
@@ -605,7 +650,7 @@
     clearTimeout(syncDebounceTimer);
     syncDebounceTimer = setTimeout(() => {
       pushToCloud({ silent: true });
-    }, 450);
+    }, 150);
   }
 
   async function pushToCloud({ silent = true, force = false } = {}) {
@@ -656,7 +701,7 @@
       idbSet('pendingSync', false);
       lsSetJson(LS_LAST_SYNC_KEY, syncRuntime.lastSyncAt);
       idbSet('lastSyncAt', syncRuntime.lastSyncAt);
-      persistDataLocally(appData, { markUpdated: false, scheduleCloud: false });
+      persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
       renderApp();
       if (!silent) showToast('Đã đồng bộ dữ liệu lên Google Sheets.', 'success');
       return true;
@@ -702,9 +747,13 @@
         return true;
       }
       const remoteVer = Number(res.version) || 0;
-      if (remoteVer !== (appData.version || 0) || !silent) {
+      if (syncRuntime.pending && !canEdit()) {
+        appData = mergeFundData(appData, res.data, remoteVer);
+        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
+        renderApp();
+      } else if (remoteVer !== (appData.version || 0) || !silent) {
         appData = normalizeData({ ...res.data, version: remoteVer, updatedAt: res.updatedAt || res.data.updatedAt });
-        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false });
+        persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
         renderApp();
       }
       syncRuntime.status = 'synced';
@@ -3581,17 +3630,48 @@
       publicRefreshBtn.addEventListener('click', async () => {
         if (syncConfig) {
           await pullFromCloud({ silent: false });
-        } else {
-          try {
-            const res = await fetch(`./data/fund-data.json?t=${Date.now()}`);
-            if (!res.ok) throw new Error('Không tải được dữ liệu mới.');
-            appData = normalizeData(await res.json());
-            persistDataLocally(appData, { markUpdated: false, scheduleCloud: false });
-            renderApp();
-            showToast('Đã làm mới dữ liệu từ Google Sheet.', 'success');
-          } catch (err) {
-            showToast(err.message, 'error');
+          return;
+        }
+        const lsData = lsGetJson(LS_DATA_KEY);
+        const idbData = await idbGet('state');
+        const lsTs = lsData ? (Date.parse(lsData.updatedAt || '') || 0) : 0;
+        const idbTs = idbData ? (Date.parse(idbData.updatedAt || '') || 0) : 0;
+
+        let newestLocal = null;
+        let localTs = 0;
+        if (idbData && idbTs > lsTs) {
+          newestLocal = normalizeData(idbData);
+          localTs = idbTs;
+        } else if (lsData) {
+          newestLocal = normalizeData(lsData);
+          localTs = lsTs;
+        }
+
+        try {
+          const res = await fetch(`./data/fund-data.json?t=${Date.now()}`);
+          if (res.ok) {
+            const snapshot = normalizeData(await res.json());
+            const snapshotTs = Date.parse(snapshot.updatedAt || '') || 0;
+            if (!newestLocal || newestLocal.transactions.length === 0 || snapshotTs > localTs) {
+              appData = snapshot;
+              persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
+              renderApp();
+              showToast('Đã làm mới dữ liệu từ Google Sheet.', 'success');
+              return;
+            }
           }
+        } catch (err) {
+          // Offline or snapshot unavailable; keep newestLocal cleanly
+        }
+
+        if (newestLocal) {
+          appData = newestLocal;
+          lsSetJson(LS_DATA_KEY, appData);
+          idbSet('state', appData);
+          renderApp();
+          showToast('Đã cập nhật dữ liệu mới nhất trên thiết bị này.', 'success');
+        } else {
+          showToast('Không tải được dữ liệu mới.', 'error');
         }
       });
     }
@@ -3694,6 +3774,7 @@
   });
 
   window.addEventListener('online', () => {
+    refreshFromLocalStorageIfNewer();
     if (syncConfig) {
       if (syncRuntime.pending && canEdit()) pushToCloud({ silent: true });
       else pullFromCloud({ silent: true });
@@ -3704,10 +3785,44 @@
 
   window.addEventListener('offline', updateSyncStatusBar);
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && syncConfig) {
+  window.addEventListener('storage', (e) => {
+    if (e.key === LS_DATA_KEY) {
+      refreshFromLocalStorageIfNewer();
+    } else if (e.key === LS_SYNC_CONFIG_KEY) {
+      syncConfig = normalizeSyncConfig(lsGetJson(LS_SYNC_CONFIG_KEY)) ||
+        (DEFAULT_CLOUD_SYNC_URL ? normalizeSyncConfig({ provider: 'gas', gasUrl: DEFAULT_CLOUD_SYNC_URL, secret: '' }) : null);
+      updateSyncStatusBar();
+      if (syncConfig) pullFromCloud({ silent: true });
+    }
+  });
+
+  if (fundChannel) {
+    fundChannel.onmessage = (e) => {
+      if (e && e.data && e.data.kind === 'data') {
+        refreshFromLocalStorageIfNewer();
+      } else if (e && e.data && e.data.kind === 'syncConfig') {
+        syncConfig = normalizeSyncConfig(lsGetJson(LS_SYNC_CONFIG_KEY)) ||
+          (DEFAULT_CLOUD_SYNC_URL ? normalizeSyncConfig({ provider: 'gas', gasUrl: DEFAULT_CLOUD_SYNC_URL, secret: '' }) : null);
+        updateSyncStatusBar();
+      }
+    };
+  }
+
+  window.addEventListener('focus', () => {
+    refreshFromLocalStorageIfNewer();
+    if (syncConfig) {
       if (syncRuntime.pending && canEdit()) pushToCloud({ silent: true });
       else pullFromCloud({ silent: true });
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      refreshFromLocalStorageIfNewer();
+      if (syncConfig) {
+        if (syncRuntime.pending && canEdit()) pushToCloud({ silent: true });
+        else pullFromCloud({ silent: true });
+      }
     }
   });
 
@@ -3754,14 +3869,16 @@
       }
     }
 
-    const lsData = lsGetJson(LS_DATA_KEY);
     const idbData = await idbGet('state');
     const idbSyncCfg = await idbGet('syncConfig');
     const idbPending = await idbGet('pendingSync');
     const idbLastSync = await idbGet('lastSyncAt');
+    const lsData = lsGetJson(LS_DATA_KEY);
 
     if (!importedShareCfg && !syncConfig && idbSyncCfg) {
       persistSyncConfig(idbSyncCfg);
+    } else if (!importedShareCfg && !syncConfig && !idbSyncCfg && DEFAULT_CLOUD_SYNC_URL) {
+      persistSyncConfig({ provider: 'gas', gasUrl: DEFAULT_CLOUD_SYNC_URL, secret: '' });
     }
     if (idbPending && !syncRuntime.pending) {
       syncRuntime.pending = true;
@@ -3783,11 +3900,13 @@
         appData = normalizeData(idbData);
         lsSetJson(LS_DATA_KEY, appData);
       } else {
+        appData = normalizeData(lsData);
         idbSet('state', appData);
       }
       syncRuntime.loadingInitial = false;
       renderApp();
     } else if (lsData && !idbData) {
+      appData = normalizeData(lsData);
       idbSet('state', appData);
       syncRuntime.loadingInitial = false;
       renderApp();
@@ -3804,7 +3923,7 @@
           if (res.ok) {
             const snapshot = await res.json();
             appData = normalizeData(snapshot);
-            persistDataLocally(appData, { markUpdated: false, scheduleCloud: false });
+            persistDataLocally(appData, { markUpdated: false, scheduleCloud: false, broadcast: false });
           }
         } catch (err) {
           // Offline without snapshot stays cleanly empty (zero demo data)
