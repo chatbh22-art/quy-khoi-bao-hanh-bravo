@@ -3389,7 +3389,7 @@
           setGasFeedback('Hãy nhập URL Web App trước khi tạo link chia sẻ.', true);
           return;
         }
-        const basePath = window.location.pathname.replace(/admin\.html$/i, 'index.html');
+        const basePath = window.location.pathname.replace(/admin(?:\.html)?$/i, '');
         const shareUrl = `${window.location.origin}${basePath}#sync=${encodeSharePayload(cfg)}`;
         const preview = document.getElementById('admin-public-link-preview');
         preview.value = shareUrl;
