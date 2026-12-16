@@ -4,7 +4,7 @@
   "description": "Quản lý tiền quỹ thu chi, kế hoạch dự chi và báo cáo cho Khối Bảo hành Bravo",
   "start_url": "./",
   "display": "standalone",
-  "background_color": "#f8fafc",
+  "background_color": "#ffffff",
   "theme_color": "#2563eb",
   "icons": [
     {

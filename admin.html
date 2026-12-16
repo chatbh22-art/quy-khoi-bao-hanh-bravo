@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Trang Quản trị Admin — Quỹ khối bảo hành Bravo." />
+  <meta name="theme-color" content="#2563eb" />
+  <title>Quản trị Admin — Quỹ khối bảo hành Bravo</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app-root"></div>
+  <input id="json-import-input" type="file" accept=".json,application/json" class="hidden" />
+  <div id="modal-root" class="modal-root" role="dialog" aria-modal="true">
+    <div id="modal-panel" class="modal-panel"></div>
+  </div>
+  <div id="toast-root" class="toast-root print-hidden"></div>
+  <script>
+    window.BRAVO_MODE = 'admin';
+  </script>
+  <script src="./app.js"></script>
+</body>
+</html>
