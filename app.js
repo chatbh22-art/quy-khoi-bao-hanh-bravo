@@ -2056,7 +2056,7 @@
       <section class="kpi-grid" aria-label="Chỉ số tổng quan quỹ">
         <div class="surface-card card-pad stack-xs">
           <div class="flex-between">
-            <span class="text-xs font-medium text-muted">Số dư quỹ hiện tại</span>
+            <span class="kpi-label kpi-label-balance">Số dư quỹ hiện tại</span>
             <span class="badge ${stats.currentBalance >= 0 ? 'badge-success' : 'badge-error'}">
               ${stats.currentBalance >= 0 ? 'Đang dương' : 'Âm quỹ'}
             </span>
@@ -2067,7 +2067,7 @@
 
         <div class="surface-card card-pad stack-xs">
           <div class="flex-between">
-            <span class="text-xs font-medium text-muted">Tổng thu lũy kế</span>
+            <span class="kpi-label kpi-label-income">Tổng thu lũy kế</span>
             <span class="badge badge-success tabular-nums">${stats.incomeCount} khoản thu</span>
           </div>
           <div class="kpi-value tabular-nums text-success">+${formatCurrency(stats.totalIncome)}</div>
@@ -2076,7 +2076,7 @@
 
         <div class="surface-card card-pad stack-xs">
           <div class="flex-between">
-            <span class="text-xs font-medium text-muted">Tổng chi lũy kế</span>
+            <span class="kpi-label kpi-label-expense">Tổng chi lũy kế</span>
             <span class="badge badge-error tabular-nums">${stats.expenseCount} khoản chi</span>
           </div>
           <div class="kpi-value tabular-nums text-error">−${formatCurrency(stats.totalExpense)}</div>
@@ -2085,7 +2085,7 @@
 
         <div class="surface-card card-pad stack-xs">
           <div class="flex-between">
-            <span class="text-xs font-medium text-muted">Dự chi còn lại</span>
+            <span class="kpi-label kpi-label-planned">Dự chi còn lại</span>
             <span class="badge badge-warning tabular-nums">${stats.activePlanCount} khoản mở</span>
           </div>
           <div class="kpi-value tabular-nums text-warning">${formatCurrency(stats.activeRemainingPlanned)}</div>
@@ -2124,7 +2124,7 @@
         <div class="surface-card card-pad stack-sm" style="min-width:0;">
           <div class="flex-between">
             <div>
-              <h2 class="section-title">Biến động Thu &amp; Chi 6 tháng phát sinh gần nhất</h2>
+              <h2 class="section-title section-title-accent section-title-blue">Biến động Thu &amp; Chi 6 tháng phát sinh gần nhất</h2>
               <p class="text-xs text-muted">Chạm vào từng tháng để xem chi tiết số liệu</p>
             </div>
             <div class="flex-row text-xs">
@@ -2156,7 +2156,7 @@
 
         <div class="surface-card card-pad stack-sm" style="min-width:0;">
           <div class="flex-between">
-            <h2 class="section-title">Dự chi sắp tới</h2>
+            <h2 class="section-title section-title-accent section-title-amber">Dự chi sắp tới</h2>
             <button type="button" data-goto-tab="plans" class="btn btn-ghost btn-sm text-primary">Xem tất cả →</button>
           </div>
           ${upcomingPlans.length === 0 ? `
@@ -2201,7 +2201,7 @@
       <section class="surface-card card-pad stack-sm">
         <div class="flex-between">
           <div>
-            <h2 class="section-title">Giao dịch gần đây</h2>
+            <h2 class="section-title section-title-accent section-title-emerald">Giao dịch gần đây</h2>
             <p class="text-xs text-muted">6 khoản thu chi mới nhất của quỹ</p>
           </div>
           <button type="button" data-goto-tab="transactions" class="btn btn-ghost btn-sm text-primary">Xem toàn bộ sổ thu chi →</button>
