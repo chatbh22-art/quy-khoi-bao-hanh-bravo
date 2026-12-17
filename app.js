@@ -3375,6 +3375,7 @@
             </div>
           </div>
 
+          ${editMode ? `
           <div class="sync-status-bar print-hidden" id="sync-status-bar">
             <div class="sync-status-left">
               <span class="sync-dot" id="sync-status-dot" style="background-color: var(--success);"></span>
@@ -3382,9 +3383,10 @@
             </div>
             <div class="sync-status-actions">
               <button id="sync-now-btn" type="button" class="btn btn-secondary btn-sm ${getActiveCloudConfig() ? '' : 'hidden'}">Đồng bộ ngay</button>
-              ${editMode ? `<button id="goto-admin-sync-btn" type="button" class="btn btn-secondary btn-sm">Cài đặt đồng bộ</button>` : ''}
+              <button id="goto-admin-sync-btn" type="button" class="btn btn-secondary btn-sm">Cài đặt đồng bộ</button>
             </div>
           </div>
+          ` : ''}
 
           <nav aria-label="Điều hướng chính" class="nav-tabs print-hidden" id="main-tabs">
             <button type="button" data-tab="overview" class="tab-btn ${uiState.activeTab === 'overview' ? 'active' : ''}">
